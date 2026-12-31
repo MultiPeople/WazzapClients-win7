@@ -1,0 +1,252 @@
+# Follows the original's releases: builds each new one for Windows 7 and
+# leaves it here as a draft release. See win7/README.md.
+name: Windows 7 release
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The original's release to build (empty: its latest)"
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win7
+
+env:
+  UPSTREAM: Chomosuke9/WazzapClients
+
+jobs:
+  check:
+    name: Look for a new release
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # to see drafts
+      actions: write # to keep the schedule on
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+    steps:
+      # GitHub turns off the schedule of a repository without commits for
+      # 60 days; turning it on again starts the count over.
+      - name: Keep the schedule on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/win7.yml/enable" || true
+
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          tag=${TAG:-$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)}
+          if ! grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$tag"; then
+            echo "'$tag' isn't a release version" >&2
+            exit 1
+          fi
+          # One that's here already, published or a draft, is done. To build
+          # a draft again, delete it first.
+          here=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -qxF "$tag" <<< "$here"; then
+            echo "$tag is here already."
+          else
+            echo "$tag is new."
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ needs.check.outputs.tag }}
+    needs: check
+    if: needs.check.outputs.tag != ''
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.check.outputs.tag }}
+      CGO_ENABLED: '0'
+      GOFLAGS: -mod=readonly
+      GOTOOLCHAIN: local # never the official Go, whose programs need Windows 10
+      # Without this secret, GIF search asks for a key of the user's own.
+      KLIPY_KEY: ${{ secrets.KLIPY_KEY }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: refs/tags/${{ needs.check.outputs.tag }}
+          path: src
+          persist-credentials: false
+
+      - name: Install Go for Windows 7
+        working-directory: .
+        run: |
+          . win7/go.env
+          dir=$(cygpath -u "$RUNNER_TEMP")/go7
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/go.zip" \
+            "https://github.com/thongtech/go-legacy-win7/releases/download/v$GO_LEGACY_VERSION/go-legacy-win7-$GO_LEGACY_VERSION.windows_amd64.zip"
+          echo "$GO_LEGACY_SHA256 *$dir/go.zip" | sha256sum --check
+          7z x -bd -y -o"$(cygpath -w "$dir")" "$(cygpath -w "$dir/go.zip")" > /dev/null
+          bin=$(dirname "$(find "$dir" -path '*/bin/go.exe' | head -n 1)")
+          cygpath -w "$bin" >> "$GITHUB_PATH"
+          # The runner has a Go of its own.
+          echo "GOROOT=$(cygpath -w "$(dirname "$bin")")" >> "$GITHUB_ENV"
+          "$bin/go.exe" version
+
+      - name: Add the Windows 7 changes
+        run: sh ../win7/prepare.sh .
+
+      - name: Vet
+        run: go vet ./cmd/wazzap ./internal/...
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build
+        run: |
+          mkdir -p bin/dist
+          go build -trimpath \
+            -ldflags "-s -w -H=windowsgui -X main.version=$VERSION -X main.klipyKey=$KLIPY_KEY" \
+            -o bin/dist/WazzapClients-windows-amd64.exe ./cmd/wazzap
+          python ../win7/checkexe.py bin/dist/WazzapClients-windows-amd64.exe
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            # 6: later ones may make installers Windows 7 doesn't run.
+            choco install innosetup --version 6.4.3 --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $iscc /Qp "/DAppVersion=$($env:VERSION.TrimStart('v'))" installer/wazzap.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ../win7/checkexe.py bin/dist/WazzapClients-Setup.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win7
+          path: |
+            src/bin/dist/WazzapClients-windows-amd64.exe
+            src/bin/dist/WazzapClients-Setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Draft ${{ needs.check.outputs.tag }}
+    needs: [check, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.check.outputs.tag }}
+      EXE: WazzapClients-windows-amd64.exe
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: refs/tags/${{ needs.check.outputs.tag }}
+          path: src
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: src/go.mod
+          cache: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: win7
+          path: dist
+
+      # As the original's: an update from one of the last five releases
+      # downloads only what changed (docs/releasing.md).
+      - name: Make update patches
+        run: |
+          tags=$(gh release list --exclude-drafts --exclude-pre-releases --limit 10 \
+            --json tagName --jq '.[].tagName' |
+            grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "$RELEASE_TAG" | head -n 5 || true)
+          for tag in $tags; do
+            old="$RUNNER_TEMP/old/$tag"
+            mkdir -p "$old"
+            gh release download "$tag" --pattern "$EXE" --dir "$old"
+            (cd src/cmd/mkpatch && go run . "$old/$EXE" "$GITHUB_WORKSPACE/dist/$EXE" \
+              "$GITHUB_WORKSPACE/dist/$EXE.from-$tag.to-$RELEASE_TAG.bsdiff")
+          done
+
+      - name: Sign
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          (cd dist && shopt -s nullglob && sha256sum *.exe *.bsdiff > SHA256SUMS)
+          sign="$RUNNER_TEMP/signrelease"
+          mkdir -p "$sign"
+          cp src/cmd/signrelease/main.go "$sign/"
+          (cd "$sign" && go mod init signrelease && go run . "$GITHUB_WORKSPACE/dist/SHA256SUMS") | tee "$RUNNER_TEMP/signed"
+          # Signed with another key, the app would refuse every update.
+          grep -qF "public key $(cat win7/update-key.pub)" "$RUNNER_TEMP/signed"
+
+      - name: Upload update patches
+        run: |
+          shopt -s nullglob
+          patches=(dist/*.bsdiff)
+          if [ ${#patches[@]} -eq 0 ]; then
+            echo 'No update patches.'
+            exit 0
+          fi
+          if ! gh release view update-patches > /dev/null 2>&1; then
+            gh release create update-patches --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title 'Update patches' \
+              --notes 'Patches the app downloads to update from one release to another. Download a release instead.'
+          fi
+          gh release upload update-patches "${patches[@]}" --clobber
+
+      # A draft unless the repository's AUTO_PUBLISH variable is "true".
+      - name: Create the release
+        env:
+          AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH }}
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          WazzapClients $RELEASE_TAG for Windows 7 (64-bit).
+
+          - \`WazzapClients-Setup.exe\`: the installer
+          - \`WazzapClients-windows-amd64.exe\`: the app alone, no installing
+
+          What's new: https://github.com/$UPSTREAM/releases/tag/$RELEASE_TAG
+
+          Source: https://github.com/$UPSTREAM/tree/$RELEASE_TAG with the changes in https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/win7
+          EOF
+          draft=--draft
+          if [ "$AUTO_PUBLISH" = true ]; then draft=; fi
+          gh release create "$RELEASE_TAG" $draft \
+            dist/WazzapClients-Setup.exe "dist/$EXE" dist/SHA256SUMS dist/SHA256SUMS.sig \
+            src/LICENSE src/THIRD_PARTY_NOTICES.md \
+            --target "$GITHUB_SHA" \
+            --title "WazzapClients $RELEASE_TAG for Windows 7" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+
+      # GitHub tells nobody of a draft; a mention does.
+      - name: Say that a draft waits
+        if: vars.AUTO_PUBLISH != 'true'
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" \
+            -f body="@Chomosuke9 $RELEASE_TAG for Windows 7 is built and waits as a draft: https://github.com/$GITHUB_REPOSITORY/releases" \
+            --silent || echo '::warning::Could not leave a comment about the draft.'

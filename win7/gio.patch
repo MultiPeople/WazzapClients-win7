@@ -1,0 +1,216 @@
+--- a/app/d3d11_windows.go
++++ b/app/d3d11_windows.go
+@@ -36,6 +36,11 @@
+ 				flags,
+ 			)
+ 			if err != nil {
++				// WazzapClients patch: a GPU too old for Direct3D 11, or
++				// without its driver, draws on the CPU.
++				dev, ctx, _, err = d3d11.CreateDevice(d3d11.DRIVER_TYPE_WARP, flags)
++			}
++			if err != nil {
+ 				return nil, fmt.Errorf("NewContext: %v", err)
+ 			}
+ 			swchain, err := d3d11.CreateSwapChain(dev, hwnd)
+--- a/app/internal/windows/windows.go
++++ b/app/internal/windows/windows.go
+@@ -343,6 +343,7 @@
+ 	UNICODE_NOCHAR = 65535
+ 
+ 	WM_CANCELMODE            = 0x001F
++	WM_CAPTURECHANGED        = 0x0215
+ 	WM_CHAR                  = 0x0102
+ 	WM_CLOSE                 = 0x0010
+ 	WM_COPYDATA              = 0x004A
+@@ -377,6 +378,8 @@
+ 	WM_QUIT                  = 0x0012
+ 	WM_RBUTTONDOWN           = 0x0204
+ 	WM_RBUTTONUP             = 0x0205
++	WM_XBUTTONDOWN           = 0x020B
++	WM_XBUTTONUP             = 0x020C
+ 	WM_SETCURSOR             = 0x0020
+ 	WM_SETFOCUS              = 0x0007
+ 	WM_SHOWWINDOW            = 0x0018
+@@ -575,6 +578,12 @@
+ 	return nil
+ }
+ 
++// HasPointerInput reports whether the system has WM_POINTER messages for
++// the mouse, introduced in Windows 8 (WazzapClients patch).
++func HasPointerInput() bool {
++	return _EnableMouseInPointer.Find() == nil && _GetPointerInfo.Find() == nil
++}
++
+ func EnableMouseInPointer(enable uint) error {
+ 	r1, _, err := _EnableMouseInPointer.Call(uintptr(enable))
+ 	if r1 == 0 {
+@@ -955,6 +964,10 @@
+ }
+ 
+ func SetThreadDpiAwarenessContext() {
++	// Introduced in Windows 10 1607 (WazzapClients patch).
++	if _SetThreadDpiAwarenessContext.Find() != nil {
++		return
++	}
+ 	_SetThreadDpiAwarenessContext.Call(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+ }
+ 
+--- a/app/os_windows.go
++++ b/app/os_windows.go
+@@ -45,7 +45,10 @@
+ 	// cursorIn tracks whether the cursor was inside the window according
+ 	// to the most recent WM_SETCURSOR.
+ 	cursorIn bool
+-	cursor   syscall.Handle
++	// legacyMouse is set on Windows 7, and mouseBtns are its held buttons.
++	legacyMouse bool
++	mouseBtns   pointer.Buttons
++	cursor      syscall.Handle
+ 
+ 	animating bool
+ 
+@@ -201,11 +204,17 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	if err := windows.RegisterTouchWindow(hwnd, 0); err != nil {
+-		return err
+-	}
+-	if err := windows.EnableMouseInPointer(1); err != nil {
+-		return err
++	// WazzapClients patch: Windows 7 has no WM_POINTER messages. The mouse
++	// comes as WM_MOUSE* there, and touches as the mouse as long as the
++	// window isn't registered for WM_TOUCH.
++	w.legacyMouse = !windows.HasPointerInput()
++	if !w.legacyMouse {
++		if err := windows.RegisterTouchWindow(hwnd, 0); err != nil {
++			return err
++		}
++		if err := windows.EnableMouseInPointer(1); err != nil {
++			return err
++		}
+ 	}
+ 	w.hdc, err = windows.GetDC(hwnd)
+ 	if err != nil {
+@@ -333,6 +342,27 @@
+ 		}
+ 
+ 		w.pointerUpdate(pi, pid, kind, lParam)
++	case windows.WM_MOUSEMOVE, windows.WM_LBUTTONDOWN, windows.WM_LBUTTONUP, windows.WM_RBUTTONDOWN, windows.WM_RBUTTONUP,
++		windows.WM_MBUTTONDOWN, windows.WM_MBUTTONUP, windows.WM_XBUTTONDOWN, windows.WM_XBUTTONUP:
++		if w.legacyMouse {
++			w.mouseEvent(msg, wParam, lParam)
++			if msg == windows.WM_XBUTTONDOWN || msg == windows.WM_XBUTTONUP {
++				return windows.TRUE
++			}
++			return 0
++		}
++	case windows.WM_CAPTURECHANGED:
++		if w.legacyMouse && w.mouseBtns != 0 {
++			w.mouseBtns = 0
++			w.ProcessEvent(pointer.Event{
++				Kind: pointer.Cancel,
++			})
++		}
++	case windows.WM_MOUSEWHEEL, windows.WM_MOUSEHWHEEL:
++		if w.legacyMouse {
++			w.scroll(wParam, lParam, msg == windows.WM_MOUSEHWHEEL, getModifiers(), mouseButtons(wParam))
++			return 0
++		}
+ 	case windows.WM_CANCELMODE:
+ 		w.ProcessEvent(pointer.Event{
+ 			Kind: pointer.Cancel,
+@@ -647,6 +677,63 @@
+ 	return windows.HTCLIENT
+ }
+ 
++// mouseEvent handles the mouse messages of systems without WM_POINTER.
++// Unlike those of WM_POINTER, their coordinates are the client area's.
++func (w *window) mouseEvent(msg uint32, wParam, lParam uintptr) {
++	kind := pointer.Move
++	switch msg {
++	case windows.WM_LBUTTONDOWN, windows.WM_RBUTTONDOWN, windows.WM_MBUTTONDOWN, windows.WM_XBUTTONDOWN:
++		kind = pointer.Press
++	case windows.WM_LBUTTONUP, windows.WM_RBUTTONUP, windows.WM_MBUTTONUP, windows.WM_XBUTTONUP:
++		kind = pointer.Release
++	}
++	// wParam has the buttons held after this message.
++	was := w.mouseBtns
++	btns := mouseButtons(wParam)
++	if kind != pointer.Move {
++		// Set before ReleaseCapture, which sends WM_CAPTURECHANGED.
++		w.mouseBtns = btns
++		if !w.config.Focused {
++			windows.SetFocus(w.hwnd)
++		}
++		switch {
++		case kind == pointer.Press && was == 0:
++			windows.SetCapture(w.hwnd)
++		case kind == pointer.Release && btns == 0:
++			windows.ReleaseCapture()
++		}
++	}
++	x, y := coordsFromlParam(lParam)
++	w.ProcessEvent(pointer.Event{
++		Kind:      kind,
++		Source:    pointer.Mouse,
++		Position:  f32.Point{X: float32(x), Y: float32(y)},
++		Buttons:   btns,
++		Time:      windows.GetMessageTime(),
++		Modifiers: getModifiers(),
++	})
++}
++
++// mouseButtons returns the buttons a mouse message's wParam says are held.
++func mouseButtons(wParam uintptr) pointer.Buttons {
++	var btns pointer.Buttons
++	for _, b := range [...]struct {
++		mk  uintptr
++		btn pointer.Buttons
++	}{
++		{0x0001, pointer.ButtonPrimary},    // MK_LBUTTON
++		{0x0002, pointer.ButtonSecondary},  // MK_RBUTTON
++		{0x0010, pointer.ButtonTertiary},   // MK_MBUTTON
++		{0x0020, pointer.ButtonQuaternary}, // MK_XBUTTON1
++		{0x0040, pointer.ButtonQuinary},    // MK_XBUTTON2
++	} {
++		if wParam&b.mk != 0 {
++			btns |= b.btn
++		}
++	}
++	return btns
++}
++
+ func (w *window) pointerUpdate(pi windows.PointerInfo, pid pointer.ID, kind pointer.Kind, lParam uintptr) {
+ 	if !w.config.Focused {
+ 		windows.SetFocus(w.hwnd)
+@@ -684,7 +771,10 @@
+ 	if err != nil {
+ 		panic(err)
+ 	}
++	w.scroll(wParam, lParam, horizontal, kmods, getPointerButtons(pi))
++}
+ 
++func (w *window) scroll(wParam, lParam uintptr, horizontal bool, kmods key.Modifiers, btns pointer.Buttons) {
+ 	x, y := coordsFromlParam(lParam)
+ 	// The WM_MOUSEWHEEL coordinates are in screen coordinates, in contrast
+ 	// to other mouse events.
+@@ -707,7 +797,7 @@
+ 		Kind:      pointer.Scroll,
+ 		Source:    pointer.Mouse,
+ 		Position:  p,
+-		Buttons:   getPointerButtons(pi),
++		Buttons:   btns,
+ 		Scroll:    sp,
+ 		Modifiers: kmods,
+ 		Time:      windows.GetMessageTime(),
+--- a/internal/d3d11/d3d11_windows.go
++++ b/internal/d3d11/d3d11_windows.go
+@@ -634,6 +634,7 @@
+ const (
+ 	SDK_VERSION          = 7
+ 	DRIVER_TYPE_HARDWARE = 1
++	DRIVER_TYPE_WARP     = 5
+ 
+ 	DXGI_FORMAT_UNKNOWN             = 0
+ 	DXGI_FORMAT_R16_FLOAT           = 54
