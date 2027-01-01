@@ -12,17 +12,17 @@ Kalau belum ada di sini, ia:
 
 1. mengambil kode rilis itu dan menjalankan `prepare.sh`,
 2. menjalankan tes dan build dengan Go untuk Windows 7 (`go.env`),
-3. menandatangani hasilnya dan membuat **draft release** dengan nomor versi yang sama,
-4. menyebut @Chomosuke9 di komentar commit, supaya ada email.
+3. menandatangani hasilnya dan langsung menerbitkannya dengan nomor versi yang sama.
 
-Aplikasi di laptop baru melihat update setelah draft-nya di-**Publish**. Kalau ada
-langkah yang gagal, tidak ada yang dirilis dan GitHub mengirim email.
+Aplikasi yang terpasang lalu meng-update dirinya sendiri. Kalau ada langkah yang gagal,
+tidak ada yang dirilis dan GitHub mengirim email.
 
-Supaya langsung terbit tanpa dicoba dulu, buat variable `AUTO_PUBLISH` berisi `true` di
-**Settings > Secrets and variables > Actions > Variables**.
+Rilis langsung terbit karena variable `AUTO_PUBLISH` berisi `true` (**Settings > Secrets
+and variables > Actions > Variables**). Tanpa itu, rilis disimpan sebagai draft dulu dan
+@Chomosuke9 disebut di komentar commit; aplikasi baru melihatnya setelah di-**Publish**.
 
-Mem-build versi tertentu: **Actions > Windows 7 release > Run workflow**. Draft yang sudah
-ada harus dihapus dulu kalau mau dibuat ulang.
+Mem-build versi tertentu: **Actions > Windows 7 release > Run workflow**. Rilis atau draft
+yang sudah ada harus dihapus dulu kalau mau dibuat ulang.
 
 ## Isi folder ini
 
